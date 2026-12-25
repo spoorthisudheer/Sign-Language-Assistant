@@ -11,4 +11,5 @@ __pycache__/
 .env
 
 # IDE settings
-.vscode/
+.vscode/backend/venv312/
+ai_model/dataset/*backup.csv
