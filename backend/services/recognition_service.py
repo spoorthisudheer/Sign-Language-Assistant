@@ -4,61 +4,64 @@ SignConnect AI - Sign Recognition Service
 
 Features:
 1. Decode webcam images received from frontend.
-2. Detect hands using OpenCV and MediaPipe.
-3. Extract 21 landmarks for each detected hand.
-4. Return actual landmark coordinates to Flask.
-5. Prepare the pipeline for future ML model integration.
+2. Detect one hand using MediaPipe.
+3. Extract 21 hand landmarks (63 features).
+4. Load the trained Random Forest model.
+5. Predict the recognized sign and confidence.
 """
 
+import os
 import base64
 import logging
 
 import cv2
 import mediapipe as mp
 import numpy as np
+import joblib
 
 logger = logging.getLogger(__name__)
+
+# --------------------------------------------------
+# LOAD TRAINED MODEL
+# --------------------------------------------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(BASE_DIR)), "ai_model", "sign_model.pkl")
+model = None
+
+try:
+    model = joblib.load(MODEL_PATH)
+    logger.info("Sign recognition model loaded successfully.")
+
+except Exception as e:
+    logger.exception("Model loading failed: %s", e)
 
 
 # --------------------------------------------------
 # MEDIAPIPE INITIALIZATION
 # --------------------------------------------------
 
-_mp_hands = None
-_mp_drawing = None
-_hands_detector = None
+_mp_hands = mp.solutions.hands
 
-try:
-    _mp_hands = mp.solutions.hands
-    _mp_drawing = mp.solutions.drawing_utils
-
-    _hands_detector = _mp_hands.Hands(
-        static_image_mode=True,
-        max_num_hands=2,
-        min_detection_confidence=0.6,
-        min_tracking_confidence=0.5
-    )
-
-    logger.info("MediaPipe hand detection initialized successfully.")
-
-except Exception as e:
-    logger.exception("MediaPipe initialization failed: %s", e)
+_hands_detector = _mp_hands.Hands(
+    static_image_mode=True,
+    max_num_hands=1,
+    min_detection_confidence=0.6,
+    min_tracking_confidence=0.5
+)
 
 
 # --------------------------------------------------
 # DECODE WEBCAM IMAGE
 # --------------------------------------------------
 
-def decode_base64_image(image_data_str: str):
-    """
-    Convert a Base64 webcam image into an OpenCV image.
-    """
+def decode_base64_image(image_data_str):
 
     if not image_data_str:
         return None
 
     try:
-        # Remove data URI header if present
         if "," in image_data_str:
             image_data_str = image_data_str.split(",", 1)[1]
 
@@ -69,12 +72,10 @@ def decode_base64_image(image_data_str: str):
             dtype=np.uint8
         )
 
-        image = cv2.imdecode(
+        return cv2.imdecode(
             image_array,
             cv2.IMREAD_COLOR
         )
-
-        return image
 
     except Exception as e:
         logger.error("Image decoding failed: %s", e)
@@ -86,29 +87,11 @@ def decode_base64_image(image_data_str: str):
 # --------------------------------------------------
 
 def extract_hand_landmarks(cv_image):
-    """
-    Detect hands and extract 21 landmarks per hand.
-
-    Each landmark contains normalized x, y and z coordinates.
-    """
 
     if cv_image is None:
-        return {
-            "detected": False,
-            "hand_count": 0,
-            "landmarks": []
-        }
-
-    if _hands_detector is None:
-        return {
-            "detected": False,
-            "hand_count": 0,
-            "landmarks": [],
-            "message": "MediaPipe is not initialized."
-        }
+        return None
 
     try:
-        # OpenCV uses BGR; MediaPipe expects RGB
         rgb_image = cv2.cvtColor(
             cv_image,
             cv2.COLOR_BGR2RGB
@@ -116,85 +99,91 @@ def extract_hand_landmarks(cv_image):
 
         results = _hands_detector.process(rgb_image)
 
-        extracted_hands = []
+        if not results.multi_hand_landmarks:
+            return None
 
-        if results.multi_hand_landmarks:
+        hand_landmarks = results.multi_hand_landmarks[0]
 
-            for hand_landmarks in results.multi_hand_landmarks:
+        features = []
 
-                points = []
+        for point in hand_landmarks.landmark:
+            features.extend([
+                point.x,
+                point.y,
+                point.z
+            ])
 
-                for landmark in hand_landmarks.landmark:
+        if len(features) != 63:
+            return None
 
-                    points.append({
-                        "x": round(landmark.x, 5),
-                        "y": round(landmark.y, 5),
-                        "z": round(landmark.z, 5)
-                    })
-
-                extracted_hands.append(points)
-
-        return {
-            "detected": len(extracted_hands) > 0,
-            "hand_count": len(extracted_hands),
-            "landmarks": extracted_hands
-        }
+        return features
 
     except Exception as e:
-
-        logger.exception("Hand landmark extraction failed: %s", e)
-
-        return {
-            "detected": False,
-            "hand_count": 0,
-            "landmarks": []
-        }
+        logger.exception("Landmark extraction failed: %s", e)
+        return None
 
 
 # --------------------------------------------------
 # MAIN SIGN PREDICTION FUNCTION
 # --------------------------------------------------
 
-def predict_sign(image_base64: str = None, target_sign: str = None):
-    """
-    Process webcam image and return actual hand landmarks.
+def predict_sign(image_base64=None, target_sign=None):
 
-    Sign classification will be added after training
-    and integrating the machine learning model.
-    """
+    if model is None:
+        return {
+            "success": False,
+            "mode": "model_error",
+            "prediction": None,
+            "confidence": 0,
+            "message": "Trained model could not be loaded."
+        }
 
-    # Decode frontend webcam image
     cv_image = decode_base64_image(image_base64)
 
     if cv_image is None:
+        return {
+            "success": False,
+            "mode": "prediction",
+            "prediction": None,
+            "confidence": 0,
+            "message": "Invalid webcam image."
+        }
+
+    features = extract_hand_landmarks(cv_image)
+
+    if features is None:
+        return {
+            "success": True,
+            "mode": "prediction",
+            "prediction": None,
+            "confidence": 0,
+            "message": "No hand detected. Show your hand clearly."
+        }
+
+    try:
+        input_data = np.array(features).reshape(1, 63)
+
+        prediction = model.predict(input_data)[0]
+
+        probabilities = model.predict_proba(input_data)[0]
+
+        confidence = float(np.max(probabilities))
+
+        return {
+            "success": True,
+            "mode": "prediction",
+            "prediction": str(prediction),
+            "confidence": round(confidence, 4),
+            "message": "Sign recognized successfully."
+        }
+
+    except Exception as e:
+        logger.exception("Prediction failed: %s", e)
 
         return {
             "success": False,
-            "mode": "landmark_detection",
+            "mode": "prediction_error",
             "prediction": None,
             "confidence": 0,
-            "landmarks_detected": False,
-            "hand_count": 0,
-            "landmarks": [],
-            "message": "No valid webcam image received."
+            "message": "Sign prediction failed."
         }
-
-    # Extract actual MediaPipe landmarks
-    landmark_result = extract_hand_landmarks(cv_image)
-
-    detected = landmark_result["detected"]
-
-    return {
-        "success": True,
-        "mode": "landmark_detection",
-        "prediction": None,
-        "confidence": 0,
-        "landmarks_detected": detected,
-        "hand_count": landmark_result["hand_count"],
-        "landmarks": landmark_result["landmarks"],
-        "message": (
-            "Hand landmarks detected successfully."
-            if detected
-            else "No hand detected. Position your hand inside the camera."
-        )
-    }
